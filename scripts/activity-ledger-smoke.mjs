@@ -42,16 +42,21 @@ await fs.writeFile(path.join(mcpRoot, 'package.json'), JSON.stringify({ scripts:
 const transport = new StdioClientTransport({
   command: process.execPath,
   args: ['dist/stdio.js', '--root', mcpRoot, '--allow-root', mcpRoot, '--bash', 'safe', '--write', 'off', '--tool-mode', 'full'],
-  env: { ...process.env, CODEXPRO_HOME: mcpHome, CODEXPRO_OPERATION_DIR: path.join(mcpHome, 'operations'), CODEXPRO_ACTIVITY_DIR: mcpActivity, CODEXPRO_ALLOW_NO_HTTP_TOKEN: '1' }
+  stderr: 'pipe',
+  env: { ...process.env, CODEXPRO_HOME: mcpHome, CODEXPRO_OPERATION_DIR: path.join(mcpHome, 'operations'), CODEXPRO_ACTIVITY_DIR: mcpActivity, CODEXPRO_ALLOW_NO_HTTP_TOKEN: '1', CODEXPRO_ACTIVITY_CONSOLE: '1' }
 });
 const client = new Client({ name: 'activity-ledger-smoke', version: '0.1.0' });
 await client.connect(transport);
+const activityChunks = [];
+transport.stderr?.on('data', (chunk) => activityChunks.push(String(chunk)));
 const opened = await client.callTool({ name: 'open_current_workspace', arguments: {} });
 const ws = opened.structuredContent.workspace_id;
 const okRead = await client.callTool({ name: 'read', arguments: { workspace_id: ws, path: 'visible.txt' } });
 assert.notEqual(okRead.isError, true);
 const badRead = await client.callTool({ name: 'read', arguments: { workspace_id: ws, path: 'missing.txt' } });
 assert.equal(badRead.isError, true);
+const secretRead = await client.callTool({ name: 'read', arguments: { workspace_id: ws, path: '--token replace-me' } });
+assert.equal(secretRead.isError, true);
 const checks = await client.callTool({ name: 'run_checks', arguments: { workspace_id: ws } });
 const checkId = checks.structuredContent.checks?.find((check) => check.command === 'npm test')?.id;
 assert.ok(checkId, 'npm test check was not discovered');
@@ -72,5 +77,22 @@ const selfRead = await client.callTool({ name: 'activity_log', arguments: { work
 assert.notEqual(selfRead.isError, true);
 assert.equal(selfRead.structuredContent.records.length, 0, 'activity_log must not record its own read');
 assert.equal(selfRead.structuredContent.nextSequence, beforeSelfReadSequence, 'activity_log must not advance the ledger sequence');
+await new Promise((resolve) => setImmediate(resolve));
+const activityEvents = activityChunks.join('').split(/\r?\n/)
+  .filter((line) => line.startsWith('[CodexPro Activity] '))
+  .map((line) => JSON.parse(line.slice('[CodexPro Activity] '.length)));
+const readEvents = activityEvents.filter((event) => event.tool === 'read');
+const checkEvents = activityEvents.filter((event) => event.tool === 'run_checks');
+assert.ok(checkEvents.some((event) => event.detail?.includes('check_ids=[')), 'non-file tools should also expose a safe argument preview');
+assert.deepEqual(readEvents.map((event) => event.status), ['started', 'ok', 'started', 'error', 'started', 'error']);
+assert.ok(readEvents.every((event) => Number.isFinite(Date.parse(event.startedAt))));
+assert.ok(readEvents[1].durationMs >= 0 && readEvents[3].durationMs >= 0);
+assert.ok(!activityEvents.some((event) => event.tool === 'activity_log'), 'activity_log must not appear in its own live feed');
+assert.ok(readEvents[0].detail?.includes('path="visible.txt"'), 'live feed should show a safe argument preview for every call');
+assert.ok(readEvents[2].detail?.includes('path="missing.txt"'), 'failed calls should retain their argument preview');
+assert.ok(readEvents[4].detail?.includes('[REDACTED_ARGUMENT]'), 'sensitive command-like argument values must be redacted');
+assert.ok(!JSON.stringify(activityEvents).includes('replace-me'), 'live feed must not expose sensitive argument values');
+assert.ok(!JSON.stringify(activityEvents).includes('visible\n'), 'live feed must not expose file contents');
+assert.ok(!JSON.stringify(activityEvents).includes('workspace_id'), 'live feed must not expose workspace identifiers');
 await client.close();
 console.log('activity ledger smoke passed');

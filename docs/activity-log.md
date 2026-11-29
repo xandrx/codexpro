@@ -10,6 +10,10 @@ Records contain only an action, status, timestamp/sequence, optional duration, e
 
 The read-only `activity_log` MCP tool accepts `after_sequence`, `kinds`, `statuses`, and a bounded `limit`. Reading the ledger is observational: `activity_log` is excluded from its own activity append path, so repeated reads do not advance the workspace sequence by themselves.
 
+## Terminal live call feed
+
+Interactive `codexpro start` sessions stream tool-call start/completion events to the existing terminal control panel. The monitor is enabled by default; press `a` at any time to toggle it off/on. Turning it back on prints the latest 10 calls. Each entry shows local start time, tool name, a bounded preview of safe arguments (including paths extracted from patch previews and compact summaries of object lists), and state/duration. Calls still running show `⏳ выполняется N сек`, refreshed every five seconds. Secret-like argument keys and values, prompts, source/content bodies, file contents, workspace IDs, and tool output are omitted or redacted. The rolling feed is in-memory and is not enabled for headless or stdio-only sessions.
+
 ## Privacy and failure behavior
 
 The ledger does not persist prompts, unrestricted source text, raw stdout/stderr, authentication values, full environment data, or arbitrary absolute paths. Storage is JSONL under `CODEXPRO_ACTIVITY_DIR`, with deterministic record/byte rotation. A truncated final line is ignored after a crash.
