@@ -38,6 +38,7 @@ import { prepareChangeSet, applyChangeSet, revertOperation, getPreparedChangeSet
 import { TelemetryRegistry } from "./telemetry.js";
 import { ActivityStore } from "./activity/store.js";
 import { ActivityRegistry } from "./activity/registry.js";
+import { activityArgumentPreview } from "./activity/preview.js";
 import type { ActivityKind, ActivityStatus } from "./activity/types.js";
 import { connectionDiagnostics, toolSurfaceDiagnostics } from "./diagnosticsOps.js";
 import { WorkspaceProcessManager } from "./processOps.js";
@@ -698,86 +699,7 @@ function shouldRegisterTool(config: CodexProConfig, name: string): boolean {
   return STANDARD_TOOLS.has(name);
 }
 
-const ACTIVITY_HIDDEN_ARGUMENT = /(?:token|secret|password|passwd|credential|authorization|cookie|prompt|content|body|patch|diff|stdin|stdout|stderr|env|payload|data|result|output|input|text|code|message|private|api[_-]?key|workspace[_-]?id|session[_-]?id|headers?)/i;
-
-function safeActivityText(value: string): string {
-  return redactSensitiveText(value)
-    .replace(/--?(?:password|passwd|token|secret|api[-_]?key|auth(?:orization)?)(?:=|\s+)(?:"[^"]*"|'[^']*'|\S+)/gi, "[REDACTED_ARGUMENT]")
-    .replace(/\b(?:password|passwd|token|secret|api[-_]?key|authorization)\s*[:=]\s*(?:"[^"]*"|'[^']*'|\S+)/gi, "[REDACTED_ARGUMENT]")
-    .replace(/[\u0000-\u001f\u007f]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function activityPatchPaths(patch: string): string[] {
-  const paths = new Set<string>();
-  for (const match of patch.matchAll(/^\*\*\* (?:Update|Add|Delete) File:\s*(.+)$/gm)) {
-    const safe = safeActivityText(match[1]).slice(0, 72);
-    if (safe) paths.add(safe);
-  }
-  for (const match of patch.matchAll(/^--- a\/(.+?)(?:\t|$)/gm)) {
-    const safe = safeActivityText(match[1]).slice(0, 72);
-    if (safe) paths.add(safe);
-  }
-  return [...paths].slice(0, 3);
-}
-
-function activityArgumentPreview(args: unknown): string {
-  if (!args || typeof args !== "object" || Array.isArray(args)) return "";
-  const parts: string[] = [];
-  for (const [key, value] of Object.entries(args as Record<string, unknown>)) {
-    if (ACTIVITY_HIDDEN_ARGUMENT.test(key)) {
-      if (/(?:patch|diff)/i.test(key) && typeof value === "string") {
-        const paths = activityPatchPaths(value);
-        parts.push(paths.length ? `files=[${paths.join(", ")}]` : `${key}=${value.length} chars`);
-      }
-      if (parts.length >= 3) break;
-      continue;
-    }
-    let summary = "";
-    if (typeof value === "string") {
-      let safe = safeActivityText(value);
-      if (/url/i.test(key)) {
-        try {
-          const parsed = new URL(safe);
-          safe = `${parsed.origin}${parsed.pathname}`;
-        } catch {}
-      }
-      if (safe) summary = `"${safe.slice(0, 72)}${safe.length > 72 ? "…" : ""}"`;
-    } else if (typeof value === "number" || typeof value === "boolean") {
-      summary = String(value);
-    } else if (Array.isArray(value)) {
-      const items = value.slice(0, 2).map((item) => {
-        if (typeof item === "string" || typeof item === "number" || typeof item === "boolean") {
-          const safe = safeActivityText(String(item));
-          return safe ? safe.slice(0, 36) : "";
-        }
-        if (item && typeof item === "object" && !Array.isArray(item)) {
-          const fields = Object.entries(item).filter(([nestedKey, nestedValue]) =>
-            !ACTIVITY_HIDDEN_ARGUMENT.test(nestedKey) &&
-            (typeof nestedValue === "string" || typeof nestedValue === "number" || typeof nestedValue === "boolean")
-          ).slice(0, 2).map(([nestedKey, nestedValue]) =>
-            `${nestedKey}:${safeActivityText(String(nestedValue)).slice(0, 28)}`
-          );
-          return fields.length ? `{${fields.join(", ")}}` : "{}";
-        }
-        return "";
-      }).filter(Boolean);
-      summary = items.length ? `[${items.join("; ")}${value.length > 2 ? "; …" : ""}]` : `${value.length} items`;
-    } else if (value && typeof value === "object") {
-      const keys = Object.keys(value).filter((nestedKey) => !ACTIVITY_HIDDEN_ARGUMENT.test(nestedKey)).slice(0, 3);
-      summary = keys.length ? `{${keys.join(", ")}${Object.keys(value).length > keys.length ? ", …" : ""}}` : "object";
-    }
-    if (summary) parts.push(`${key}=${summary}`);
-    if (parts.length >= 3) break;
-  }
-  if (parts.length) return parts.join(" · ").slice(0, 220);
-  const allKeys = Object.keys(args as Record<string, unknown>);
-  const visibleKeys = allKeys.filter((key) => !ACTIVITY_HIDDEN_ARGUMENT.test(key)).slice(0, 4);
-  if (visibleKeys.length) return `fields: ${visibleKeys.join(", ")}`;
-  if (allKeys.some((key) => /workspace[_-]?id/i.test(key))) return "workspace=active";
-  return allKeys.length ? "arguments omitted" : "no arguments";
-}
+// Console argument previews are implemented in activity/preview.ts.
 
 function registerCodexTool(
   config: CodexProConfig,
@@ -792,7 +714,7 @@ function registerCodexTool(
       name !== SUPERTOOL_NAME && name !== "activity_log";
     const activityId = activityConsoleEnabled ? randomUUID() : undefined;
     const startedAt = Date.now();
-    const detail = activityId ? activityArgumentPreview(args) : "";
+    const detail = activityId ? activityArgumentPreview(name, args) : "";
     const emitActivity = (status: "started" | "ok" | "error") => {
       if (!activityId) return;
       const event = {

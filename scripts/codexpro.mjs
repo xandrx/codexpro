@@ -340,7 +340,9 @@ function labelValue(label, value) {
 
 function statusLine(status, detail = '') {
   const marker = status === 'ok' ? paint('green', 'OK') : status === 'warn' ? paint('yellow', 'WARN') : paint('cyan', '..');
-  console.log(`${marker} ${detail}`);
+  currentActivityMonitor?.suspend();
+  try { console.log(`${marker} ${detail}`); }
+  finally { currentActivityMonitor?.resume(); }
 }
 
 function profileSummary(profile) {
@@ -1698,30 +1700,10 @@ async function assertPortAvailable(host, port) {
 
 const spawnedChildren = new Set();
 
-function formatActivityDuration(durationMs) {
-  const safe = Math.max(0, Math.floor(Number(durationMs) || 0));
-  return safe >= 1000 ? `${(safe / 1000).toFixed(1)} сек` : `${safe} мс`;
-}
-
-function formatActivityRow(row, now = Date.now()) {
-  const startedAt = Date.parse(row.startedAt);
-  const time = Number.isFinite(startedAt)
-    ? new Date(startedAt).toLocaleTimeString(undefined, { hour12: false })
-    : '--:--:--';
-  const elapsedMs = row.status === 'started' && Number.isFinite(startedAt)
-    ? Math.max(0, now - startedAt)
-    : row.durationMs;
-  const state = row.status === 'started'
-    ? `⏳ выполняется ${Math.floor(elapsedMs / 1000)} сек`
-    : row.status === 'ok'
-      ? `✓ выполнено за ${formatActivityDuration(elapsedMs)}`
-      : `✕ ошибка за ${formatActivityDuration(elapsedMs)}`;
-  const detail = row.detail ? ` · ${row.detail}` : '';
-  return `${time}  ${String(row.tool).padEnd(24)} ${state}${detail}`;
-}
+let currentActivityMonitor;
 
 function spawnLogged(name, command, args, options = {}) {
-  const { verbose = false, ...spawnOptions } = options;
+  const { verbose = false, activityMonitor, ...spawnOptions } = options;
   const invocation = processInvocation(command, args);
   const child = spawn(invocation.command, invocation.args, {
     ...spawnOptions,
@@ -1731,67 +1713,43 @@ function spawnLogged(name, command, args, options = {}) {
   child.codexproKillTree = Boolean(invocation.killTree);
   const logLines = [];
   const pendingLines = { stdout: '', stderr: '' };
-  const activityCalls = [];
-  let activityMonitorEnabled = true;
-  const consumeActivityLine = (line) => {
-    const prefix = '[CodexPro Activity] ';
-    if (name !== 'codexpro' || !line.startsWith(prefix)) return;
-    let event;
-    try { event = JSON.parse(line.slice(prefix.length)); } catch { return; }
-    if (typeof event?.id !== 'string' || typeof event?.tool !== 'string' || typeof event?.startedAt !== 'string') return;
-    let row = activityCalls.find((item) => item.id === event.id);
-    if (!row) {
-      if (event.status !== 'started') return;
-      row = {
-        id: event.id,
-        tool: event.tool.slice(0, 64),
-        detail: typeof event.detail === 'string' ? redactForLog(event.detail).replace(/[\r\n\t]+/g, ' ').slice(0, 180) : '',
-        startedAt: event.startedAt,
-        status: 'started'
-      };
-      activityCalls.unshift(row);
-    }
-    if (typeof event.detail === 'string') row.detail = redactForLog(event.detail).replace(/[\r\n\t]+/g, ' ').slice(0, 180);
-    if (['started', 'ok', 'error'].includes(event.status)) row.status = event.status;
-    if (Number.isFinite(event.durationMs)) row.durationMs = Math.max(0, Math.floor(event.durationMs));
-    activityCalls.splice(10);
-    if (activityMonitorEnabled) process.stderr.write(`[Activity] ${formatActivityRow(row)}\n`);
-  };
-  const activityTicker = name === 'codexpro' ? setInterval(() => {
-    if (!activityMonitorEnabled) return;
-    const now = Date.now();
-    for (const row of activityCalls) {
-      if (row.status !== 'started' || now - Date.parse(row.startedAt) < 5000) continue;
-      process.stderr.write(`[Activity] ${formatActivityRow(row, now)}\n`);
-    }
-  }, 5000) : undefined;
-  activityTicker?.unref?.();
-  const record = (stream, key, chunk) => {
-    const text = redactForLog(String(chunk));
-    logLines.push(...text.split(/\r?\n/).filter(Boolean).map((line) => `[${name}] ${line}`));
+  const recordLine = (stream, line) => {
+    if (activityMonitor?.consumeLine(line)) return;
+    const text = redactForLog(line);
+    if (!text) return;
+    logLines.push('[' + name + '] ' + text);
     while (logLines.length > 120) logLines.shift();
-    const combined = pendingLines[key] + text;
-    const completeLines = combined.split(/\r?\n/);
-    pendingLines[key] = completeLines.pop() ?? '';
-    for (const line of completeLines) consumeActivityLine(line);
-    if (verbose) {
-      const visibleText = text.replace(/\[CodexPro Activity\] \{[^\r\n]*\}\r?\n?/g, '');
-      if (visibleText) stream.write(`[${name}] ${visibleText}`);
+    if (verbose) stream.write('[' + name + '] ' + text + '\n');
+  };
+  const record = (stream, key, chunk) => {
+    if (!activityMonitor) {
+      const text = redactForLog(String(chunk));
+      logLines.push(...text.split(/\r?\n/).filter(Boolean).map(line => '[' + name + '] ' + line));
+      while (logLines.length > 120) logLines.shift();
+      if (verbose) stream.write('[' + name + '] ' + text);
+      return;
     }
+    const combined = pendingLines[key] + String(chunk);
+    const lines = combined.split(/\r?\n/);
+    pendingLines[key] = lines.pop() ?? '';
+    for (const line of lines) recordLine(stream, line);
   };
   child.codexproLogTail = () => logLines.join('\n');
-  child.codexproActivityTail = () => activityCalls.map(({ id, ...item }) => ({ ...item }));
-  child.codexproToggleActivityMonitor = () => {
-    activityMonitorEnabled = !activityMonitorEnabled;
-    return activityMonitorEnabled;
-  };
+  child.codexproActivityMonitor = activityMonitor;
   spawnedChildren.add(child);
+  // Decode UTF-8 across chunk boundaries, including activity descriptions.
+  if (activityMonitor) {
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('end', () => recordLine(process.stdout, pendingLines.stdout));
+    child.stderr.on('end', () => recordLine(process.stderr, pendingLines.stderr));
+  }
   child.stdout.on('data', (chunk) => record(process.stdout, 'stdout', chunk));
   child.stderr.on('data', (chunk) => record(process.stderr, 'stderr', chunk));
   child.on('exit', (code, signal) => {
-    if (activityTicker) clearInterval(activityTicker);
+    activityMonitor?.stop();
     spawnedChildren.delete(child);
-    if (verbose) console.error(`[${name}] exited code=${code} signal=${signal}`);
+    if (verbose) console.error('[' + name + '] exited code=' + code + ' signal=' + signal);
   });
   return child;
 }
@@ -3770,7 +3728,7 @@ function printControlHelp() {
   console.log('  c      copy connector value (Tunnel ID or Server URL)');
   console.log('  u      print connector value only');
   console.log('  o      open local setup/status page');
-  console.log('  a      toggle live activity monitor (shows the last 10 calls when enabled)');
+  console.log('  a      toggle live activity monitor (active calls and 10 recent completions)');
   console.log('  p      print Create App fields');
   console.log('  m      print mode help');
   console.log('  h      show controls');
@@ -4814,28 +4772,17 @@ async function runSettings(argv) {
 }
 
 function writeControlPrompt() {
-  process.stdout.write('codexpro> ');
+  console.log('codexpro>');
 }
 
-function printActivityTail(getActivityTail) {
-  const rows = typeof getActivityTail === 'function' ? getActivityTail() : [];
-  console.log('\nRecent MCP tool calls (last 10)');
-  if (!rows.length) {
-    console.log('  No tool calls recorded yet.');
-    return;
-  }
-  for (const row of rows) console.log(`  ${formatActivityRow(row)}`);
+function toggleActivityMonitor(monitor) {
+  const enabled = monitor?.toggle() ?? false;
+  console.log('Activity monitor ' + (enabled ? 'ON' : 'OFF') + '.');
 }
 
-function toggleActivityMonitor(toggle, getActivityTail) {
-  const enabled = typeof toggle === 'function' ? toggle() : false;
-  console.log(`\nActivity monitor ${enabled ? 'ON' : 'OFF'}.`);
-  if (enabled) printActivityTail(getActivityTail);
-  return enabled;
-}
-
-function runControlPanel(details, cleanup = cleanupChildren, getActivityTail = () => [], toggleActivity = () => false) {
+function runControlPanel(details, cleanup = cleanupChildren, monitor, verbose = false) {
   if (!process.stdin.isTTY) {
+    monitor?.start(false);
     process.stdin.setEncoding('utf8');
     process.stdin.resume();
     return new Promise(() => {
@@ -4845,13 +4792,14 @@ function runControlPanel(details, cleanup = cleanupChildren, getActivityTail = (
           cleanup();
           process.exit(0);
         } else if (normalized === 'a') {
-          toggleActivityMonitor(toggleActivity, getActivityTail);
+          toggleActivityMonitor(monitor);
         }
       });
     });
   }
 
   writeControlPrompt();
+  monitor?.start(!verbose && process.stderr.isTTY);
 
   process.stdin.setEncoding('utf8');
   if (typeof process.stdin.setRawMode === 'function') process.stdin.setRawMode(true);
@@ -4859,56 +4807,61 @@ function runControlPanel(details, cleanup = cleanupChildren, getActivityTail = (
 
   return new Promise(() => {
     process.stdin.on('data', (key) => {
-      if (key === '\u0003') {
-        console.log('\nStopping CodexPro...');
-        cleanup();
-        process.exit(130);
-      }
-      const normalized = key.toLowerCase();
-      if (key === '\r' || key === '\n') {
-        const opened = openUrl(details.chatgptSettingsUrl);
-        console.log(opened
-          ? details.connectionType === 'tunnel'
-            ? '\nOpened ChatGPT connector settings. Choose Connection: Tunnel and use the displayed Tunnel ID.'
-            : '\nOpened ChatGPT connector settings. The Server URL is already copied; paste it into Server URL.'
-          : '\nCould not open ChatGPT automatically.');
-        writeControlPrompt();
-      } else if (normalized === 'c') {
-        const value = details.connectionType === 'tunnel' ? details.tunnelId : details.serverUrl;
-        const copied = copyToClipboard(value);
-        const label = details.connectionType === 'tunnel' ? 'Tunnel ID' : 'Server URL';
-        console.log(copied.ok ? `\n${label} copied with ${copied.command}.` : '\nCould not copy automatically.');
-        writeControlPrompt();
-      } else if (normalized === 'u') {
-        console.log(`\n${details.connectionType === 'tunnel' ? details.tunnelId : details.serverUrl}`);
-        writeControlPrompt();
-      } else if (normalized === 'o') {
-        if (!details.localStatusUrl) {
-          console.log('\nNo local status page URL is available for this run.');
-        } else {
-          const opened = openUrl(details.localStatusUrl);
-          console.log(opened ? '\nOpened local CodexPro setup/status page.' : `\nCould not open automatically. Open this URL:\n${details.localStatusUrl}`);
+      monitor?.suspend();
+      try {
+        if (key === '\u0003') {
+          console.log('\nStopping CodexPro...');
+          cleanup();
+          process.exit(130);
         }
-        writeControlPrompt();
-      } else if (normalized === 'a') {
-        toggleActivityMonitor(toggleActivity, getActivityTail);
-        writeControlPrompt();
-      } else if (normalized === 'p') {
-        console.log('');
-        printCreateAppFields(details);
-        console.log('');
-        writeControlPrompt();
-      } else if (normalized === 'm') {
-        printModeHelp();
-        console.log('');
-        writeControlPrompt();
-      } else if (normalized === 'h' || normalized === '?') {
-        printControlHelp();
-        writeControlPrompt();
-      } else if (normalized === 'q') {
-        console.log('\nStopping CodexPro...');
-        cleanup();
-        process.exit(0);
+        const normalized = key.toLowerCase();
+        if (key === '\r' || key === '\n') {
+          const opened = openUrl(details.chatgptSettingsUrl);
+          console.log(opened
+            ? details.connectionType === 'tunnel'
+              ? '\nOpened ChatGPT connector settings. Choose Connection: Tunnel and use the displayed Tunnel ID.'
+              : '\nOpened ChatGPT connector settings. The Server URL is already copied; paste it into Server URL.'
+            : '\nCould not open ChatGPT automatically.');
+          writeControlPrompt();
+        } else if (normalized === 'c') {
+          const value = details.connectionType === 'tunnel' ? details.tunnelId : details.serverUrl;
+          const copied = copyToClipboard(value);
+          const label = details.connectionType === 'tunnel' ? 'Tunnel ID' : 'Server URL';
+          console.log(copied.ok ? `\n${label} copied with ${copied.command}.` : '\nCould not copy automatically.');
+          writeControlPrompt();
+        } else if (normalized === 'u') {
+          console.log(`\n${details.connectionType === 'tunnel' ? details.tunnelId : details.serverUrl}`);
+          writeControlPrompt();
+        } else if (normalized === 'o') {
+          if (!details.localStatusUrl) {
+            console.log('\nNo local status page URL is available for this run.');
+          } else {
+            const opened = openUrl(details.localStatusUrl);
+            console.log(opened ? '\nOpened local CodexPro setup/status page.' : `\nCould not open automatically. Open this URL:\n${details.localStatusUrl}`);
+          }
+          writeControlPrompt();
+        } else if (normalized === 'a') {
+          toggleActivityMonitor(monitor);
+          writeControlPrompt();
+        } else if (normalized === 'p') {
+          console.log('');
+          printCreateAppFields(details);
+          console.log('');
+          writeControlPrompt();
+        } else if (normalized === 'm') {
+          printModeHelp();
+          console.log('');
+          writeControlPrompt();
+        } else if (normalized === 'h' || normalized === '?') {
+          printControlHelp();
+          writeControlPrompt();
+        } else if (normalized === 'q') {
+          console.log('\nStopping CodexPro...');
+          cleanup();
+          process.exit(0);
+        }
+      } finally {
+        monitor?.resume();
       }
     });
   });
@@ -4933,7 +4886,7 @@ function waitForUnexpectedRuntimeExit(server, cleanup = cleanupChildren, label =
 }
 
 function holdRuntime(server, details, cleanup, headless) {
-  return headless ? waitForUnexpectedRuntimeExit(server, cleanup) : runControlPanel(details, cleanup, server.codexproActivityTail, server.codexproToggleActivityMonitor);
+  return headless ? waitForUnexpectedRuntimeExit(server, cleanup) : runControlPanel(details, cleanup, server.codexproActivityMonitor, server.codexproVerbose);
 }
 
 async function main() {
@@ -5257,10 +5210,16 @@ async function main() {
 
   const verboseLogs = Boolean(args.logRequests || process.env.CODEXPRO_LOG_REQUESTS === '1');
   statusLine('wait', 'Starting local MCP server');
-  const server = spawnLogged('codexpro', process.execPath, [httpPath], { cwd: projectRoot, env: serverEnv, verbose: verboseLogs });
+  if (!headless) {
+    const { ConsoleActivityMonitor } = await import('../dist/activity/consoleMonitor.js');
+    currentActivityMonitor = new ConsoleActivityMonitor(process.stdout, redactForLog);
+  }
+  const server = spawnLogged('codexpro', process.execPath, [httpPath], { cwd: projectRoot, env: serverEnv, verbose: verboseLogs, activityMonitor: currentActivityMonitor });
+  server.codexproVerbose = verboseLogs;
   let cloudflared;
   let cleanupTunnelCredentials = () => {};
   const cleanup = () => {
+    currentActivityMonitor?.stop();
     cleanupTunnelCredentials();
     cleanupChildren();
     clearRuntimeConnection(root);

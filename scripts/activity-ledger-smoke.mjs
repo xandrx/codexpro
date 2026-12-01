@@ -88,8 +88,8 @@ assert.deepEqual(readEvents.map((event) => event.status), ['started', 'ok', 'sta
 assert.ok(readEvents.every((event) => Number.isFinite(Date.parse(event.startedAt))));
 assert.ok(readEvents[1].durationMs >= 0 && readEvents[3].durationMs >= 0);
 assert.ok(!activityEvents.some((event) => event.tool === 'activity_log'), 'activity_log must not appear in its own live feed');
-assert.ok(readEvents[0].detail?.includes('path="visible.txt"'), 'live feed should show a safe argument preview for every call');
-assert.ok(readEvents[2].detail?.includes('path="missing.txt"'), 'failed calls should retain their argument preview');
+assert.equal(readEvents[0].detail, 'visible.txt', 'live feed should show a compact safe file preview');
+assert.equal(readEvents[2].detail, 'missing.txt', 'failed calls should retain their argument preview');
 assert.ok(readEvents[4].detail?.includes('[REDACTED_ARGUMENT]'), 'sensitive command-like argument values must be redacted');
 assert.ok(!JSON.stringify(activityEvents).includes('replace-me'), 'live feed must not expose sensitive argument values');
 assert.ok(!JSON.stringify(activityEvents).includes('visible\n'), 'live feed must not expose file contents');
