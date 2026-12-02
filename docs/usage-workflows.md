@@ -48,6 +48,8 @@ codexpro inspect
 codexpro review
 ```
 
+In interactive Windows console sessions, the first character of the terminal window title uses an eight-frame animation while MCP activity is running, even when the on-screen activity monitor is toggled off. Search, file, terminal, Git and network tools use distinct motion patterns; simultaneous different tool categories use a separate parallel pattern while rotating. Short operations rotate quickly, rotation slows after 5 seconds, and tasks running for 30 seconds switch to a gentle pulse (slowing further after 2 minutes). The original title is restored when the monitor becomes idle or stops.
+
 Useful modes:
 
 ```bash
