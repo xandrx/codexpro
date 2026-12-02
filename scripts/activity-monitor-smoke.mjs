@@ -48,10 +48,19 @@ try {
   assert.ok(searchTitleFrames.includes(windowTitle.value[0]), 'search activity should use its directional animation');
   assert.ok(windowTitle.value.endsWith(originalWindowTitle), 'the original terminal title should be preserved');
   const firstTitleFrame = windowTitle.value[0];
+  const beforeLiveRefresh = tty.writes.length;
   await new Promise(resolve => setTimeout(resolve, 1300));
   assert.notEqual(windowTitle.value[0], firstTitleFrame, 'the terminal title frame should animate while work is active');
   assert.equal(new Set(observedTitleFrames.filter(frame => searchTitleFrames.includes(frame))).size, 8,
     'short search activity should visit all eight rotation frames');
+  const liveRefreshWrites = tty.writes.slice(beforeLiveRefresh);
+  assert.ok(liveRefreshWrites.length > 0, 'the active row should receive a periodic refresh');
+  for (const write of liveRefreshWrites) {
+    assert.equal((write.match(/\x1b\[2K/g) || []).length, 1,
+      'periodic refresh should erase and rewrite only the active row');
+    assert.ok(!write.includes('\x1b[J'), 'periodic refresh must not clear the whole activity block');
+    assert.ok(!write.includes('MCP Activity'), 'unchanged header should not be redrawn');
+  }
   for (let i = 0; i < 13; i++) {
     monitor.consumeLine(call('c' + i, 'started'));
     monitor.consumeLine(call('c' + i, 'ok'));
@@ -71,7 +80,9 @@ try {
     'file tools should use their own eight-frame animation');
   assert.ok(!monitor.snapshot()[0].detail.includes('secret-value'));
   assert.ok(!monitor.snapshot()[0].detail.includes('\u001b'));
-  assert.ok(tty.writes.some(text => /\x1b\[\d+A\r\x1b\[J/.test(text)), 'live rows should be erased and redrawn in place');
+  assert.ok(tty.writes.some(text => text.includes('\x1b[2K')), 'changed rows should be updated in place');
+  assert.ok(!tty.writes.some(text => /\x1b\[\d+A\r\x1b\[J/.test(text)),
+    'ordinary activity updates must not clear the whole activity block');
   tty.columns = 54;
   tty.rows = 7;
   tty.emit('resize');

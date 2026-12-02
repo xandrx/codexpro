@@ -119,7 +119,7 @@ export class ConsoleActivityMonitor {
   private started = false;
   private live = false;
   private pauseDepth = 0;
-  private drawn = 0;
+  private renderedLines: string[] = [];
   private timer?: ReturnType<typeof setInterval>;
   private titleTimer?: ReturnType<typeof setInterval>;
   private readonly windowTitle?: WindowTitlePort;
@@ -131,7 +131,7 @@ export class ConsoleActivityMonitor {
   private titleFrame = 0;
   private lastTitleFrameAt = 0;
   private titleAnimationKey = "";
-  private readonly resize = () => this.render();
+  private readonly resize = () => { this.clear(); this.render(); };
 
   constructor(
     private readonly output: Output,
@@ -230,14 +230,50 @@ export class ConsoleActivityMonitor {
   }
 
   private clear(): void {
-    if (!this.drawn) return;
-    this.output.write("\x1b[" + this.drawn + "A\r\x1b[J");
-    this.drawn = 0;
+    if (!this.renderedLines.length) return;
+    this.output.write("\x1b[" + this.renderedLines.length + "A\r\x1b[J");
+    this.renderedLines = [];
+  }
+
+  private drawLines(lines: string[]): void {
+    const previous = this.renderedLines;
+    if (!previous.length) {
+      this.output.write(lines.join("\r\n") + "\r\n");
+      this.renderedLines = lines;
+      return;
+    }
+
+    const previousCount = previous.length;
+    const sharedCount = Math.min(previousCount, lines.length);
+    let updates = "";
+
+    // The cursor is kept immediately below the block. Visit only rows whose
+    // contents changed, then return to the same anchor before the next row.
+    for (let index = 0; index < sharedCount; index++) {
+      if (previous[index] === lines[index]) continue;
+      updates += "\x1b[" + previousCount + "A";
+      if (index) updates += "\x1b[" + index + "B";
+      updates += "\r\x1b[2K" + lines[index];
+      updates += "\x1b[" + (previousCount - index) + "B\r";
+    }
+
+    if (lines.length > previousCount) {
+      updates += lines.slice(previousCount).join("\r\n") + "\r\n";
+    } else if (lines.length < previousCount) {
+      for (let index = lines.length; index < previousCount; index++) {
+        updates += "\x1b[" + previousCount + "A";
+        if (index) updates += "\x1b[" + index + "B";
+        updates += "\r\x1b[2K\x1b[" + (previousCount - index) + "B\r";
+      }
+      updates += "\x1b[" + (previousCount - lines.length) + "A\r";
+    }
+
+    if (updates) this.output.write(updates);
+    this.renderedLines = lines;
   }
 
   private render(): void {
     if (!this.started || !this.live || !this.enabled || this.pauseDepth) return;
-    this.clear();
     const width = Math.max(1, (this.output.columns || 80) - 1);
     const room = Math.max(0, (this.output.rows || 24) - 3);
     const rows = this.snapshot();
@@ -249,8 +285,7 @@ export class ConsoleActivityMonitor {
     const color = !process.env.NO_COLOR;
     const lines = [fit(header, width), ...visible.map(row => formatActivityRow(row, now, width, toolWidth, color)),
       fit("[A] Monitor OFF  [H] Help  [Q] Quit", width)];
-    this.output.write(lines.join("\r\n") + "\r\n");
-    this.drawn = lines.length;
+    this.drawLines(lines);
   }
 
   private updateWindowTitle(force = false): void {
